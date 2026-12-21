@@ -7,6 +7,15 @@
 #include <string.h>
 #include <time.h>
 #include <stdbool.h>
+#include <glob.h>
+
+// Filza rootless (iphoneos-arm64) package from TIGI Software's repo.
+// TIGI's URL answers with a 302 to cdn.tigisoftware.com, so redirects must be followed.
+#ifndef FILZA_DEB_URL
+#define FILZA_DEB_URL "https://tigisoftware.com/cydia/com.tigisoftware.filza64bit_5.0.1-6_iphoneos-arm64.deb"
+#endif
+
+#define FILZA_IPA_PATH "../Filza-Jailed-iOS26-GeoSn0w.ipa"
 
 // Pretty colors on the screen, pretty colors everywhere.
 #define COLOR_RESET   "\033[0m"
@@ -73,7 +82,14 @@ int tweakFetchUtils() {
         return 0;
     }
 
-    curl_easy_setopt(curl, CURLOPT_URL, "https://tigisoftware.com/cydia/com.tigisoftware.filza64bit_4.0.1-4_iphoneos-arm64.deb");
+    curl_easy_setopt(curl, CURLOPT_URL, FILZA_DEB_URL);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, pbarCallBack);
@@ -92,21 +108,75 @@ int extractTweakDEB() {
     return system("ar -x filza.deb") == 0;
 }
 
+// The data member's compression depends on how TIGI built the package
+// (gz, xz, lzma, bz2 or zst), so take whichever data.tar.* ar produced and let tar detect it.
 int extractDATAFromDebTweak() {
-    return system("tar -xzf data.tar.gz") == 0;
+    glob_t g;
+    if (glob("data.tar*", 0, NULL, &g) != 0 || g.gl_pathc != 1) {
+        fprintf(stderr, COLOR_RED "[-] Expected exactly one data.tar member in the DEB, found %zu.\n" COLOR_RESET,
+                (size_t)g.gl_pathc);
+        globfree(&g);
+        return 0;
+    }
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "tar -xf '%s'", g.gl_pathv[0]);
+    globfree(&g);
+    return system(cmd) == 0;
+}
+
+static int isFilzaAppBundle(const char *path) {
+    char plist[1024];
+    struct stat st;
+    snprintf(plist, sizeof(plist), "%s/Info.plist", path);
+    return stat(plist, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static int copyFilzaApp(const char *src) {
+    char cmd[1200];
+    snprintf(cmd, sizeof(cmd), "cp -R '%s' Payload/", src);
+    return system(cmd) == 0;
 }
 
 int moveFilzaToPayload() {
-    system("mkdir -p Payload");
+    // Rootless packages install under /var/jb; rootful ones under /Applications.
+    const char *knownPaths[] = { "var/jb/Applications/Filza.app", "Applications/Filza.app" };
+    const char *src = NULL;
+    char found[1024] = {0};
 
-    if (system("cp -R Applications/Filza.app Payload/") == 0)
-        return 1;
-    
-    return system("find . -type d -name Filza.app -exec cp -R {} Payload/ \\;") == 0;
+    system("rm -rf Payload && mkdir -p Payload");
+
+    for (size_t i = 0; i < sizeof(knownPaths) / sizeof(knownPaths[0]); i++) {
+        if (isFilzaAppBundle(knownPaths[i])) {
+            src = knownPaths[i];
+            break;
+        }
+    }
+
+    if (!src) {
+        FILE *p = popen("find . -path ./Payload -prune -o -type d -name Filza.app -print 2>/dev/null", "r");
+        if (p) {
+            if (fgets(found, sizeof(found), p)) {
+                found[strcspn(found, "\r\n")] = '\0';
+                if (isFilzaAppBundle(found))
+                    src = found;
+            }
+            pclose(p);
+        }
+    }
+
+    if (!src) {
+        fprintf(stderr, COLOR_RED "[-] Filza.app was not found in the DEB's data.\n" COLOR_RESET);
+        return 0;
+    }
+
+    return copyFilzaApp(src) && isFilzaAppBundle("Payload/Filza.app");
 }
 
 int buildFinalFilzaIPA() {
-    return system("zip -r ../Filza-Jailed-iOS26-GeoSn0w.ipa Payload > /dev/null 2>&1") == 0;
+    // zip -r adds to an existing archive, so drop the IPA from an earlier run first.
+    unlink(FILZA_IPA_PATH);
+    return system("zip -r " FILZA_IPA_PATH " Payload > /dev/null 2>&1") == 0;
 }
 
 void nukeTempFiles() {
@@ -137,6 +207,8 @@ int main() {
     }
 
     printf(COLOR_BLUE "[i] Creating working directory...\n" COLOR_RESET);
+    // A failed earlier run leaves _GEO_TEMP behind; start clean so old DEB data can't mix in.
+    system("rm -rf _GEO_TEMP");
     mkdir("_GEO_TEMP", 0755);
     if (chdir("_GEO_TEMP") != 0) {
         printf(COLOR_RED "[ - ] Failed to enter working directory.\n" COLOR_RESET);
